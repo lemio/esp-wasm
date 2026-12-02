@@ -782,13 +782,17 @@ async function build(retry?: () => void): Promise<FlashPart[] | undefined> {
   // Arduino's Serial: the native USB port when flashing over it, otherwise UART0.
   // (esp_wasm/hwcdc_serial.cpp in the sysroot provides the native USB object.)
   const defines = mode === "arduino" ? [`ARDUINO_USB_CDC_ON_BOOT=${flasher.usesNativeUsb ? 1 : 0}`] : [];
+  const installedLibraries = async () => Promise.all((await listLibraries()).map(async (lib) => ({
+    id: lib.id, version: lib.version, includeDirs: lib.includeDirs, files: await libraryFiles(lib),
+  })));
   try {
     if (isCh32()) {
-      // CH32V003 (ch32fun, or WCH's Arduino core): no installed libraries or trace hooks (ESP32-S3 only).
+      // CH32 (ch32fun, or WCH's Arduino core): installed libraries for sketches; no trace hooks (ESP32-S3 only).
+      const libraries = mode === "ch32v003-arduino" ? await installedLibraries() : [];
       const built = sourceTexts();
       // With the inspector open, the code is built for it: unoptimized, so every local variable can be read.
       const debugInfo = selectedCh32Inspector()?.visible ?? false;
-      const result = await compiler.build(files.map((f) => ({ path: f.path, content: f.model.getValue() })), { target: "ch32v003", framework: mode === "ch32v003-arduino" ? "arduino" : "ch32fun", chip: ch32Chip, debugInfo, usbSerial: isUsbSerialProject(), serialOverSwio: (ch32Chip === "ch32x035" || selectCh32Via.value === "funprog") && selectCh32Via.value !== "usb" });
+      const result = await compiler.build(files.map((f) => ({ path: f.path, content: f.model.getValue() })), { target: "ch32v003", framework: mode === "ch32v003-arduino" ? "arduino" : "ch32fun", chip: ch32Chip, debugInfo, libraries, usbSerial: isUsbSerialProject(), serialOverSwio: (ch32Chip === "ch32x035" || selectCh32Via.value === "funprog") && selectCh32Via.value !== "usb" });
       for (const f of files) setDiagnostics(f.model, result.diagnostics, f.path);
       ch32Built[ch32Chip] = { chip: ch32Chip, sources: sourcesKey(), lineTable: result.lineTable, elf: result.elf, image: result.parts[0].data, texts: built };
       out.log(`Build OK in ${(result.durationMs / 1000).toFixed(1)}s, app.bin ${result.parts[0].data.length} bytes (${CH32_CHIP_NAMES[ch32Chip]})${debugInfo ? ", with debug info for the inspector" : ""}`, "ok");
@@ -798,9 +802,7 @@ async function build(retry?: () => void): Promise<FlashPart[] | undefined> {
     const trace = chkTrace.checked;
     // With the inspector open, the code is built for it: debug info, no trace hooks.
     const debugInfo = inspector.visible;
-    const libraries = await Promise.all((await listLibraries()).map(async (lib) => ({
-      id: lib.id, version: lib.version, includeDirs: lib.includeDirs, files: await libraryFiles(lib),
-    })));
+    const libraries = await installedLibraries();
     const built = sourceTexts();
     const result = await compiler.build(
       files.map((f) => ({ path: f.path, content: f.model.getValue() })),
@@ -826,7 +828,8 @@ async function build(retry?: () => void): Promise<FlashPart[] | undefined> {
 
       // A missing header: suggest a library instead of showing the compiler's error.
       const missing = missingHeaders(e.diagnostics);
-      if (missing.length && onlyMissingHeaders(e.diagnostics)) {
+      // (ch32fun programs don't use Arduino libraries, so there's nothing to install for them.)
+      if (missing.length && onlyMissingHeaders(e.diagnostics) && mode !== "ch32v003") {
         for (const header of missing) {
           out.appendElement(librarySuggestion(header, (name) => {
             out.log(`Installed ${name}; it's kept in this browser for later builds.`, "ok");

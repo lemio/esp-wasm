@@ -1,35 +1,7 @@
 import { elfToImage } from "../image/esp-image";
 import { FLASH_OFFSETS } from "../image/flash-layout";
 import type { Toolchain } from "./toolchain";
-import type { BuildLibrary, BuildOptions, BuildResult, Diagnostic, LogLevel, SourceFile } from "./types";
-
-/** Compiled library objects, kept for the worker's lifetime: key → object file. */
-const libraryObjects = new Map<string, Uint8Array>();
-
-/** FNV-1a, to keep object cache keys short. */
-function hash(text: string): string {
-  let h = 0x811c9dc5;
-  for (let i = 0; i < text.length; i++) h = Math.imul(h ^ text.charCodeAt(i), 0x01000193);
-  return (h >>> 0).toString(16);
-}
-
-/** Compiled objects persist in the browser database (gzip), so a library compiles once, not per session. */
-async function cachedObject(key: string): Promise<Uint8Array | undefined> {
-  try {
-    const blob = await dbRequest(OBJECTS, "readonly", (s) => s.get(key) as IDBRequest<Blob | undefined>);
-    return blob ? await gunzipBlob(blob) : undefined;
-  } catch {
-    return undefined; // no IndexedDB (e.g. private mode): compile instead
-  }
-}
-async function storeObject(key: string, data: Uint8Array): Promise<void> {
-  try {
-    const blob = await gzip(data);
-    await dbRequest(OBJECTS, "readwrite", (s) => s.put(blob, key));
-  } catch { /* best effort */ }
-}
-const libRoot = (lib: BuildLibrary) => `/libs/${lib.id.replace(/[^A-Za-z0-9_.-]/g, "_")}`;
-const LIB_SOURCE = /\.(c|cc|cpp|cxx|S)$/;
+import type { BuildOptions, BuildResult, Diagnostic, LogLevel, SourceFile } from "./types";
 
 /**
  * Trace builds: instrument basic blocks and keep full debug info, unoptimized: every line maps
@@ -49,7 +21,7 @@ import { attachDocs } from "../debug/source-docs";
 import { addStatementHooks } from "../debug/statement-hooks";
 import traceRuntime from "../debug/trace-runtime.cpp?raw";
 import { parseElf } from "../image/elf";
-import { OBJECTS, dbRequest, gunzipBlob, gzip } from "../libraries/db";
+import { addLibraries, compileLibraries } from "./libraries";
 import { usedLibraries } from "./used-libraries";
 import { COMPAT_DIR, COMPAT_HEADERS } from "./compat-headers";
 import { addPrototypes } from "./prototypes";
@@ -119,16 +91,11 @@ export async function build(
   const { vfs } = tc;
   vfs.resetDir("src");
   vfs.resetDir("build");
-  vfs.resetDir("libs");
   vfs.resetDir(COMPAT_DIR.slice(1));
   for (const [path, content] of Object.entries(COMPAT_HEADERS)) vfs.writeFile(`${COMPAT_DIR.slice(1)}/${path}`, content);
-  for (const lib of libraries) {
-    for (const f of lib.files) vfs.writeFile(`${libRoot(lib).slice(1)}/${f.path}`, f.content);
-  }
   // Installed libraries' headers are visible to the sketch and to each other.
   const libIncludes = [
-    // -isystem: warnings inside third-party headers don't flood the sketch's output.
-    ...libraries.flatMap((lib) => lib.includeDirs.flatMap((d) => ["-isystem", `${libRoot(lib)}${d === "." ? "" : `/${d}`}`])),
+    ...addLibraries(tc, libraries),
     // Stand-ins for headers ESP-IDF 6 removed; searched last.
     `-idirafter${COMPAT_DIR}`,
   ];
@@ -185,50 +152,15 @@ export async function build(
   }
   if (objects.length === 0) throw new BuildError("No source files to compile");
 
-  // 1b. Installed libraries, linked after the user's objects. Each object is
-  // compiled once: cached in memory and in the browser database, keyed by
-  // library version, toolchain version, file and flags.
+  // 1b. Installed libraries, linked after the user's objects.
   // Trace builds give libraries debug info too (it doesn't change their code): the inspector then
   // knows the layout of their classes, like the Adafruit_NeoPixel object a sketch declares.
   const libDebug = debug ? LIB_DEBUG_FLAGS : [];
-  const flagsHash = hash([tc.manifest.version, ...defines, ...libIncludes, ...libDebug].join(" "));
-  for (const lib of libraries) {
-    const sources = lib.files.filter((x) => LIB_SOURCE.test(x.path));
-    let compiled = 0;
-    for (const f of sources) {
-      const key = `${lib.id}@${lib.version}|${flagsHash}|${f.path}`;
-      const obj = `/build/lib${objects.length}.o`;
-      let data = libraryObjects.get(key) ?? (await cachedObject(key));
-      if (!data) {
-        if (compiled === 0) log(`Compiling library ${lib.id} (${sources.length} files, once; then it's cached)…`, "muted");
-        compiled++;
-        if (compiled % 50 === 0) log(`  ${compiled}/${sources.length}`, "muted");
-        const isC = f.path.endsWith(".c");
-        const res = await runWasi(tc.clang, [
-          tc.manifest.tools.clang.argv0,
-          ...common,
-          ...(isC ? cflags : [...cxxflags, "-Wno-c++11-narrowing"]),
-          ...defines.map((d) => `-D${d}`),
-          ...libIncludes,
-          ...libDebug,
-          "-w", // third-party code: don't flood the output with its warnings
-          "-fno-color-diagnostics",
-          "-c", `${libRoot(lib)}/${f.path}`,
-          "-o", obj,
-        ], vfs);
-        diagnostics.push(...parseDiagnostics(res.stderr));
-        if (res.exitCode !== 0) {
-          throw new BuildError(`Compiling library ${lib.id} (${f.path}) failed`, diagnostics, res.stderr);
-        }
-        data = vfs.readFile(obj)!.slice();
-        await storeObject(key, data);
-      } else {
-        vfs.writeFile(obj.slice(1), data);
-      }
-      libraryObjects.set(key, data);
-      objects.push(obj);
-    }
-  }
+  await compileLibraries(tc, libraries, {
+    cacheKey: [...defines, ...libIncludes, ...libDebug],
+    args: (isC) => [...common, ...(isC ? cflags : [...cxxflags, "-Wno-c++11-narrowing"]), ...defines.map((d) => `-D${d}`), ...libIncludes, ...libDebug],
+    objects, diagnostics, log,
+  });
 
   // 2. Link against the precompiled ESP-IDF sysroot.
   const elfPath = "/build/app.elf";

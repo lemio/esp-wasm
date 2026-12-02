@@ -66,6 +66,24 @@ export async function searchByHeader(header: string): Promise<LibraryCandidate[]
 const SOURCE_EXT = /\.(h|hh|hpp|hxx|inc|inl|ipp|tpp|c|cc|cpp|cxx|S)$/;
 const JSDELIVR_API = "https://data.jsdelivr.com/v1/packages/gh";
 const JSDELIVR_CDN = "https://cdn.jsdelivr.net/gh";
+const GITHUB_RAW = "https://raw.githubusercontent.com";
+
+/**
+ * One file of a GitHub repository: from jsDelivr, or from GitHub itself when jsDelivr refuses it
+ * (403 for files over 20 MB, such as U8g2's fonts).
+ */
+async function repoFile(repo: string, ref: string, path: string): Promise<Uint8Array> {
+  let res = await fetch(`${JSDELIVR_CDN}/${repo}@${ref}/${path}`);
+  if (res.status === 403) {
+    // jsDelivr names tag "v1.2.3" as version "1.2.3".
+    for (const tag of [ref, `v${ref}`]) {
+      res = await fetch(`${GITHUB_RAW}/${repo}/${tag}/${path}`);
+      if (res.ok) break;
+    }
+  }
+  if (!res.ok) throw new Error(`Download of ${path} failed: ${res.status}`);
+  return new Uint8Array(await res.arrayBuffer());
+}
 
 /** The package as published on PlatformIO (a .tar.gz). */
 async function fromRegistry(downloadUrl: string): Promise<Map<string, Uint8Array>> {
@@ -113,9 +131,7 @@ async function fromGitHub(repoUrl: string, version: string, onProgress?: Progres
   const worker = async () => {
     while (next < wanted.length) {
       const p = wanted[next++];
-      const res = await fetch(`${JSDELIVR_CDN}/${repo}@${usedRef}/${p}`);
-      if (!res.ok) throw new Error(`Download of ${p} failed: ${res.status}`);
-      files.set(p, new Uint8Array(await res.arrayBuffer()));
+      files.set(p, await repoFile(repo, usedRef, p));
       onProgress?.(files.size, wanted.length);
     }
   };

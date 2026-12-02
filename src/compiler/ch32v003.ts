@@ -9,14 +9,21 @@ import { buildLineTable } from "../debug/line-table";
 import { PT_LOAD, parseElf } from "../image/elf";
 import { BuildError, parseDiagnostics } from "./diagnostics";
 import { SDI_SERIAL_HEADER } from "./ch32-sdi-serial";
+import { addLibraries, compileLibraries } from "./libraries";
 import { addPrototypes } from "./prototypes";
 import type { Toolchain } from "./toolchain";
 import type { BuildOptions, BuildResult, Ch32Chip, Diagnostic, LogLevel, SourceFile } from "./types";
+import { usedLibraries } from "./used-libraries";
 import { runWasi } from "./wasi-runner";
 
 export const CH32V003_FLASH_SIZE = 16 * 1024;
 /** Flash sizes; the CH32X035 (F8U6, G8U, …) has 62K for programs. */
 export const CH32_FLASH_SIZE: Record<Ch32Chip, number> = { ch32v003: CH32V003_FLASH_SIZE, ch32x035: 62 * 1024 };
+/**
+ * WCH's GCC has an interrupt type of its own ("WCH-Interrupt-fast": the hardware saves the
+ * registers); clang would ignore it and end the handler with ret instead of mret.
+ */
+const forClang = (code: string) => code.replace(/interrupt\s*\(\s*"WCH-Interrupt-fast"\s*\)/g, 'interrupt("machine")');
 const CH32_NAME: Record<Ch32Chip, string> = { ch32v003: "CH32V003", ch32x035: "CH32X035" };
 
 /** ch32fun.c includes the program's funconfig.h; this is the one used when there's none. */
@@ -91,10 +98,11 @@ export async function buildCh32v003(
   const sources = arduino || userSources.some((s) => s.path === "funconfig.h")
     ? userSources
     : [...userSources, { path: "funconfig.h", content: DEFAULT_FUNCONFIG }];
+  // Installed libraries the code includes (Arduino libraries: for sketches).
+  const libraries = arduino ? usedLibraries(userSources, options.libraries ?? []) : [];
+  const libIncludes = addLibraries(tc, libraries, (f) => forClang(f.content));
   for (const s of sources) {
-    // WCH's GCC has an interrupt type of its own ("WCH-Interrupt-fast": the hardware saves the
-    // registers); clang would ignore it and end the handler with ret instead of mret.
-    let content = s.content.replace(/interrupt\s*\(\s*"WCH-Interrupt-fast"\s*\)/g, 'interrupt("machine")');
+    let content = forClang(s.content);
     // Sketches: Arduino-style prototypes, so functions can be used before they're defined.
     if (s.path.endsWith(".ino")) content = addPrototypes(content, `/src/${s.path}`);
     vfs.writeFile(`src/${s.path}`, content);
@@ -131,6 +139,7 @@ export async function buildCh32v003(
       tc.manifest.tools.clang.argv0,
       ...common,
       ...(ext === "S" ? [] : lang),
+      ...libIncludes,
       ...(path.startsWith("/src/") && ext !== "S" ? debugFlags : []),
       "-fno-color-diagnostics",
       "-c", path,
@@ -141,6 +150,14 @@ export async function buildCh32v003(
     if (res.stderr && path.startsWith("/src/")) log(res.stderr, "info");
     objects.push(obj);
   }
+
+  const cflags = libraries.length ? readArgs(tc, "c.txt", flags) : [];
+  const cxxflags = libraries.length ? readArgs(tc, "cxx.txt", flags) : [];
+  await compileLibraries(tc, libraries, {
+    cacheKey: [flags, ...common, ...libIncludes],
+    args: (isC) => [...common, ...(isC ? cflags : [...cxxflags, "-Wno-c++11-narrowing"]), ...libIncludes],
+    objects, diagnostics, log,
+  });
 
   const elfPath = "/build/app.elf";
   const linkArgs = readArgs(tc, "link.txt", flags).flatMap((a) => (a === "@OBJECTS@" ? objects : [a.replace("@OUTPUT@", elfPath)]));
