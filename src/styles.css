@@ -353,3 +353,20 @@ button[aria-expanded="true"] { background: var(--border); }
 .jt-asm tr.current td { background: rgba(255, 204, 102, .14); }
 .jt-asm-regs { margin-top: 2px; color: #9cdcfe; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 11px; }
 .download-link { display: block; margin: 2px 0; color: #7fb8ff; }
+
+/* The open folder (src/ui/folder-panel.ts). */
+.folder-panel { width: 240px; }
+.folder-panel .folder-title { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-actions { display: flex; flex-wrap: wrap; gap: 4px; margin-top: 6px; }
+.folder-panel button.folder-entry { display: block; flex-shrink: 0; width: 100%; text-align: left; background: transparent;
+  color: var(--text); border-radius: 0; padding-top: 2px; padding-bottom: 2px; font-size: 13px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.folder-panel button.folder-entry:hover:not(:disabled) { background: var(--border); }
+.folder-panel button.folder-entry[aria-selected="true"] { background: var(--border); box-shadow: inset 2px 0 0 var(--accent); }
+
+/* A share button at the top right of an example in the list. */
+.example-row { position: relative; }
+.example-row .example { padding-right: 70px; }
+.example-share { position: absolute; top: 6px; right: 8px; font-size: 11px; padding: 0 6px; opacity: 0; }
+.example-row:hover .example-share, .example-share:focus-visible { opacity: 1; }
+@media (hover: none) { .example-share { opacity: 1; } }

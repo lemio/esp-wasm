@@ -8,7 +8,9 @@
  * meaning OK. The program data is XORed with an 8-byte key made from the chip's UID and ID.
  *
  * Order: identify, read the config (it holds the UID), erase, key, program in 56-byte chunks (and an empty
- * one at the end), key, verify, reset.
+ * one at the end), key, verify, reset. As wchisp does, the image is padded to whole 1 KB sectors first, so no
+ * chunk has an odd length. The bootloader can't read code flash back: verify sends the data again and the chip
+ * compares it.
  */
 export const WCH_ISP_FILTERS = [
   { vendorId: 0x4348, productId: 0x55e0 },
@@ -108,28 +110,33 @@ export class WchIsp {
     const body = data.map((b, i) => b ^ key[i % 8]);
     const len = 5 + body.length;
     const reply = await this.exchange([cmd, len & 0xff, len >> 8, ...le32(address), padding, ...body], timeoutMs);
-    if (reply.payload.length && reply.payload[0] !== 0) {
-      throw new Error(`${cmd === CMD.verify ? "verify failed: the flash differs" : "programming failed"} at 0x${address.toString(16)}`);
+    // The result is in the payload; no payload is no confirmation.
+    if (reply.payload[0] !== 0) {
+      const result = reply.payload.length ? `result 0x${reply.payload[0].toString(16)}` : "no result";
+      throw new Error(`${cmd === CMD.verify ? "verify failed: the flash differs" : "programming failed"} at 0x${address.toString(16)} (${result})`);
     }
   }
 
-  /** Erase, program and verify `image` (it starts at flash address 0), then start it. */
+  /** Erase, program and verify `image` (it starts at flash address 0). `run` starts it. */
   async flash(image: Uint8Array, progress: (pct: number, stage: string) => void): Promise<void> {
     progress(0, "Identifying");
     const { chipId, uid } = await this.identify();
-    const sectors = Math.max(MIN_ERASE_SECTORS, Math.ceil(image.length / SECTOR));
+    const padded = new Uint8Array(Math.ceil(image.length / SECTOR) * SECTOR);
+    padded.set(image);
+    const sectors = Math.max(MIN_ERASE_SECTORS, padded.length / SECTOR);
     progress(0, "Erasing");
     await this.exchange([CMD.erase, 0x04, 0x00, ...le32(sectors)], 8000);
 
     for (const [stage, cmd, wait] of [["Writing", CMD.program, 1000], ["Verifying", CMD.verify, 3000]] as const) {
       const key = await this.setKey(chipId, uid);
-      for (let at = 0; at < image.length; at += CHUNK) {
-        await this.sendData(cmd, at, Array.from(image.subarray(at, at + CHUNK)), key, wait);
-        progress(Math.round((Math.min(at + CHUNK, image.length) / image.length) * 100), stage);
+      for (let at = 0; at < padded.length; at += CHUNK) {
+        await this.sendData(cmd, at, Array.from(padded.subarray(at, at + CHUNK)), key, wait);
+        progress(Math.round((Math.min(at + CHUNK, padded.length) / padded.length) * 100), stage);
       }
       // The bootloader wants an empty write at the end to finish programming.
-      if (cmd === CMD.program) await this.sendData(cmd, image.length, [], key, wait);
+      if (cmd === CMD.program) await this.sendData(cmd, padded.length, [], key, wait);
     }
+    this.log(`USB bootloader: verified ${image.length} bytes (${padded.length} with padding)`);
   }
 
   /** Leave the bootloader: the chip resets and runs the program. */

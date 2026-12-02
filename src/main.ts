@@ -24,6 +24,8 @@ import { JtagInspector } from "./debug/jtag/inspector";
 import { XtensaOcd } from "./debug/jtag/xtensa-ocd";
 import { isWebUsbSupported } from "./debug/jtag/usb-jtag";
 import { Console } from "./ui/console";
+import { Folder, type OpenFile, folderSupported, isDirty, isSource, projectDirOf } from "./files/folder";
+import { FolderPanel } from "./ui/folder-panel";
 import { type Example, ExamplesPanel } from "./ui/examples";
 import { libraryFiles, listLibraries, removeLibrary } from "./libraries/store";
 import { librarySuggestion, missingHeaders, onlyMissingHeaders } from "./libraries/suggest";
@@ -159,9 +161,26 @@ for (const m of CH32_MODES) {
 }
 const ch32Text = (m: Ch32Mode) => [mainFile(m), ...ch32Extras[m]].map((f) => f.model.getValue()).join("\0");
 
+// A folder on the user's computer. While one of its files is open, its project replaces the one kept
+// in the browser: the same editor, build and flash, with files saved to disk on request.
+let folder: Folder | undefined;
+interface DiskProject {
+  /** Its folder, from the opened folder's root. */
+  dir: string;
+  /** Built, the main file first. */
+  sources: OpenFile[];
+  /** Other files opened beside them (a README, say). */
+  others: OpenFile[];
+}
+let disk: DiskProject | undefined;
+/** A disk file's path in its project (and so in the build). */
+const inProject = (f: OpenFile, dir: string) => (dir && f.path.startsWith(`${dir}/`) ? f.path.slice(dir.length + 1) : f.path);
+const asProjectFile = (f: OpenFile): ProjectFile => ({ path: inProject(f, disk!.dir), model: f.model });
+
 /** All files of the current project, main file first. */
 const projectFiles = (): ProjectFile[] =>
-  mode === "arduino" ? [mainFile("arduino"), ...extras]
+  disk ? disk.sources.map(asProjectFile)
+  : mode === "arduino" ? [mainFile("arduino"), ...extras]
   : isCh32(mode) ? [mainFile(mode), ...ch32Extras[mode]]
   : [mainFile("idf")];
 /** The Arduino project's contents, to tell whether it changed since it was opened. */
@@ -170,25 +189,29 @@ const arduinoText = () => [mainFile("arduino"), ...extras].map((f) => f.model.ge
 /** Show a project file in the editor, with tabs when the project has more than one. */
 function show(file: ProjectFile) {
   editor.setModel(file.model);
-  const files = projectFiles();
-  tabsEl.hidden = files.length < 2;
+  const files = tabFiles();
+  tabsEl.hidden = files.length < 2 && !disk;
   tabsEl.replaceChildren(...files.map((f) => {
     const tab = document.createElement("button");
     tab.className = "tab";
     tab.setAttribute("role", "tab");
     tab.setAttribute("aria-selected", String(f.path === file.path));
-    tab.textContent = f.path;
+    const open = disk && [...disk.sources, ...disk.others].find((o) => o.model === f.model);
+    tab.textContent = open && isDirty(open) ? `● ${f.path}` : f.path;
+    if (open) tab.title = `${folder!.name}/${open.path}${isDirty(open) ? " (not saved)" : ""}`;
     tab.onclick = () => show(f);
     return tab;
   }));
 }
+/** The editor's tabs: the project's files, and others opened from its folder. */
+const tabFiles = (): ProjectFile[] => (disk ? [...projectFiles(), ...disk.others.map(asProjectFile)] : projectFiles());
 
 const targetLabel = document.querySelector<HTMLElement>(".toolbar .target");
 function setMode(m: Mode) {
   mode = m;
   selectMode.value = m;
   storage.set("esp-wasm:mode", m);
-  show(projectFiles()[0]);
+  show(tabFiles().find((f) => f.model === editor.getModel()) ?? projectFiles()[0]);
   // The CH32V003 flashes over its UART bootloader; the ESP32-S3's trace, inspector and reset don't apply.
   const ch32 = isCh32(m);
   setArduinoTarget(m === "ch32v003-arduino" ? ch32Chip : "esp32");   // which core's names the completions and hover describe
@@ -248,7 +271,10 @@ const savedCh32Via = () => {
 };
 selectCh32Via.value = savedCh32Via();
 setMode(mode);
-selectMode.onchange = () => setMode(selectMode.value as Mode);
+selectMode.onchange = () => {
+  setMode(selectMode.value as Mode);
+  rememberTarget();
+};
 selectCh32Via.onchange = () => {
   storage.set("esp-wasm:ch32-via", selectCh32Via.value);
   setMode(mode);
@@ -261,7 +287,10 @@ function setCh32Chip(chip: Ch32ChipId) {
   selectCh32Via.value = chip === "ch32v003" ? savedCh32Via() : savedCh32Via() === "usb" ? "usb" : "funprog";
   setMode(mode);
 }
-selectCh32Chip.onchange = () => setCh32Chip(selectCh32Chip.value as Ch32ChipId);
+selectCh32Chip.onchange = () => {
+  setCh32Chip(selectCh32Chip.value as Ch32ChipId);
+  rememberTarget();
+};
 
 /** Replace a CH32V003 project with an example: ch32fun's, or the Arduino core's (asks first if it was changed). */
 function openCh32Example(ex: Example) {
@@ -284,6 +313,8 @@ function openCh32Example(ex: Example) {
 
 /** Replace the Arduino project with an example (asks first if the current sketch was changed). */
 function openExample(ex: Example) {
+  // With a folder open, examples are kept there, as files.
+  if (folder) return void openExampleInFolder(ex);
   if (ex.kind === "ch32v003" || ex.kind === "ch32v003-arduino") return openCh32Example(ex);
   const changed = arduinoText() !== (storage.get(PRISTINE_KEY) ?? ARDUINO_SOURCE);
   if (changed &&
@@ -304,9 +335,186 @@ function openExample(ex: Example) {
   setStatus(`Example: ${ex.title}`);
 }
 
+// ---- A folder on this computer ----
+
+const btnFolder = $<HTMLButtonElement>("btn-folder");
+btnFolder.hidden = !folderSupported();
+/** The folder from before a reload, still waiting for the user's permission. */
+let rememberedFolder: FileSystemDirectoryHandle | undefined;
+const folderPanel = new FolderPanel($("folder-panel"), {
+  openFile: (path) => void openDiskFile(path).catch(folderError),
+  save: () => void saveFolder(),
+  openFolder: () => void chooseFolder(),
+  closeFolder: () => closeFolder(),
+  hide: () => showFolderPanel(false),
+});
+const folderError = (e: unknown) => out.log(`Folder: ${(e as Error).message}`, "error");
+
+function showFolderPanel(visible: boolean) {
+  btnFolder.setAttribute("aria-expanded", String(visible));
+  folderPanel.show(visible);
+}
+
+const targetKey = () => `esp-wasm:folder-target:${folder!.name}/${disk!.dir}`;
+/** The user picked another board for a folder's project: use it again next time. */
+function rememberTarget() {
+  if (disk) storage.set(targetKey(), JSON.stringify({ mode, chip: ch32Chip }));
+}
+
+function folderChanged() {
+  const current = tabFiles().find((f) => f.model === editor.getModel());
+  if (current) show(current);
+  void folderPanel.render();
+}
+
+/** Open a file of the folder, and with a source file its folder as the project. */
+async function openDiskFile(path: string): Promise<void> {
+  const from = folder!;
+  const file = await from.open(path);
+  const dir = projectDirOf(path);
+  if (!isSource(path) && disk) {
+    // A file to read or edit beside the project.
+    if (![...disk.sources, ...disk.others].includes(file)) disk.others.push(file);
+  } else {
+    const paths = await from.projectSources(path);
+    if (!paths.length) {
+      out.log(`${path}: there are no source files to build in this folder, so open it from a project.`, "muted");
+      return;
+    }
+    const sources: OpenFile[] = [];
+    for (const p of paths) sources.push(await from.open(p));
+    if (from !== folder) return;
+    const others = disk && disk.dir === dir ? disk.others.filter((f) => !sources.includes(f)) : [];
+    if (!sources.includes(file) && !others.includes(file)) others.push(file);
+    disk = { dir, sources, others };
+    await chooseTarget(paths[0]);
+  }
+  show(asProjectFile(file));
+  storage.set("esp-wasm:folder-file", path);
+  folderPanel.setCurrent(path);
+}
+
+/** The board for a folder's project: what was chosen before, what its example says, else by file type. */
+async function chooseTarget(main: string): Promise<void> {
+  let saved: { mode?: string; chip?: string } = {};
+  try { saved = JSON.parse(storage.get(targetKey()) ?? "{}"); } catch { /* ignore */ }
+  const target = saved.mode ? saved : await folder!.meta(disk!.dir);
+  const guess: Mode = main.endsWith(".ino") ? (isCh32() ? "ch32v003-arduino" : "arduino") : isCh32() ? "ch32v003" : "idf";
+  const next = isMode(target.mode ?? null) ? (target.mode as Mode) : guess;
+  if (isCh32(next) && (target.chip === "ch32v003" || target.chip === "ch32x035") && target.chip !== ch32Chip) setCh32Chip(target.chip);
+  setMode(next);
+}
+
+async function openExampleInFolder(ex: Example): Promise<void> {
+  const target: Mode = ex.kind === "ch32v003" || ex.kind === "ch32v003-arduino" ? ex.kind : "arduino";
+  const chip = ex.chip ?? (target === "ch32v003" ? "ch32v003" : ch32Chip);
+  try {
+    const path = await folder!.addExample(ex.title, ex.files, { mode: target, ...(isCh32(target) ? { chip } : {}) });
+    await openDiskFile(path);
+    out.log(`Example ${ex.library} › ${ex.path} is in ${folder!.name}/${projectDirOf(path)}`, "muted");
+    if (ex.status && !ex.status.ok) out.log(`Note: this example doesn't build here (${ex.status.stage}): ${ex.status.error}`, "warn");
+    setStatus(`Example: ${ex.title}`);
+  } catch (e) {
+    out.log(`Couldn't put the example in the folder: ${(e as Error).message}`, "error");
+  }
+}
+
+async function saveFolder(): Promise<void> {
+  if (!folder) return;
+  let saved = 0;
+  for (const f of folder.unsaved) {
+    try {
+      if (await folder.save(f, (p) => confirm(`${p} was changed by another program since it was opened. Overwrite it?`))) saved++;
+    } catch (e) {
+      out.log(`Couldn't save ${f.path}: ${(e as Error).message}`, "error");
+    }
+  }
+  if (saved) setStatus(`Saved ${saved} file${saved > 1 ? "s" : ""}`);
+}
+
+/** Close the folder (asking first when that loses edits). */
+function closeFolder(): boolean {
+  const unsaved = folder?.unsaved.map((f) => f.path) ?? [];
+  if (unsaved.length && !confirm(`Close the folder and lose the unsaved changes in ${unsaved.join(", ")}?`)) return false;
+  const old = folder;
+  folder = undefined;
+  disk = undefined;
+  setMode(mode); // back to the project kept in the browser
+  old?.dispose();
+  folderPanel.setFolder(undefined);
+  showFolderPanel(false);
+  void Folder.remember(undefined);
+  return true;
+}
+
+async function useFolder(root: FileSystemDirectoryHandle): Promise<void> {
+  if (folder && !closeFolder()) return;
+  folder = new Folder(root, folderChanged);
+  rememberedFolder = undefined;
+  btnFolder.textContent = "Folder";
+  folderPanel.setFolder(folder);
+  showFolderPanel(true);
+  await Folder.remember(root);
+}
+
+async function chooseFolder(): Promise<void> {
+  try {
+    await useFolder(await Folder.pick());
+  } catch (e) {
+    if ((e as Error).name !== "AbortError") folderError(e);
+  }
+}
+
+/** After a reload: the file that was open, if it's still there. */
+async function reopenFolder(root: FileSystemDirectoryHandle): Promise<void> {
+  const last = storage.get("esp-wasm:folder-file");
+  await useFolder(root);
+  if (last) await openDiskFile(last).then(() => restoreBuild(), () => { /* it's gone */ });
+}
+
+btnFolder.onclick = async () => {
+  if (folder) return showFolderPanel(!folderPanel.visible);
+  const before = rememberedFolder;
+  if (!before) return chooseFolder();
+  rememberedFolder = undefined;
+  btnFolder.textContent = "Folder";
+  // Permission has to be asked during the click; refused, the next click offers the folder picker.
+  if (await Folder.allowed(before, true).catch(() => false)) await reopenFolder(before).catch(folderError);
+};
+
+window.addEventListener("keydown", (e) => {
+  if (!folder || e.key.toLowerCase() !== "s" || !(e.metaKey || e.ctrlKey) || e.altKey) return;
+  e.preventDefault();
+  void saveFolder();
+}, true);
+
+// Closing or reloading with unsaved files: the browser asks whether to leave.
+window.addEventListener("beforeunload", (e) => {
+  if (!folder?.unsaved.length) return;
+  e.preventDefault();
+  e.returnValue = "";
+});
+
+/** A link that opens this page with the example (?example=<id>). */
+function exampleLink(ex: Example): string {
+  const url = new URL(location.href);
+  url.search = `?example=${encodeURIComponent(ex.id).replace(/%2F/gi, "/")}`;
+  url.hash = "";
+  return url.href;
+}
+
 const examples = new ExamplesPanel($("examples-panel"), openExample, () => {
   btnExamples.setAttribute("aria-expanded", "false");
   btnExamples.focus();
+}, async (ex) => {
+  const link = exampleLink(ex);
+  try {
+    await navigator.clipboard.writeText(link);
+  } catch (e) {
+    out.log(`Couldn't copy the link; here it is: ${link}`, "warn");
+    throw e;
+  }
+  out.log(`Link to ${ex.title} copied: ${link}`, "muted");
 });
 
 /** Show the installed libraries in the examples panel. */
@@ -1061,6 +1269,30 @@ $("btn-clear").onclick = () => out.clear();
 
 out.log("esp-wasm: ESP32-S3 compiler and flasher that runs entirely in your browser.", "muted");
 refreshButtons();
+// The folder that was open: straight back if the browser still allows it, else one click away.
+const folderRestored: Promise<unknown> = folderSupported()
+  ? Folder.remembered().then(async (root) => {
+    if (!root || folder) return;
+    if (await Folder.allowed(root, false)) return reopenFolder(root);
+    rememberedFolder = root;
+    btnFolder.textContent = `Reopen ${root.name}`;
+  }).catch(folderError)
+  : Promise.resolve();
+
+// A shared link (?example=<id>): open that example, once the folder (if one was open) is back, so it lands there.
+const sharedExample = new URLSearchParams(location.search).get("example");
+if (sharedExample) {
+  const rest = location.search.slice(1).split("&").filter((p) => p && !p.startsWith("example=")).join("&");
+  // So a reload doesn't open it again over later work.
+  history.replaceState(null, "", `${location.pathname}${rest ? `?${rest}` : ""}${location.hash}`);
+  void folderRestored.then(async () => {
+    const ex = await examples.find(sharedExample);
+    if (ex) openExample(ex);
+    else out.log(`The linked example "${sharedExample}" doesn't exist (any more).`, "warn");
+  }).catch((e) => out.log(`Couldn't open the linked example: ${(e as Error).message}`, "error"));
+}
+// For testing without the folder picker (e.g. with the origin's private file system).
+if (import.meta.env.DEV) Object.assign(window, { useFolder });
 // After a reload: give the inspector the last build back (if the sources haven't changed since).
 void restoreBuild();
 // After a reload: the serial monitor was on, so turn it back on, if the port can be had without

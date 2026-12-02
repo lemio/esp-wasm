@@ -11,6 +11,8 @@
     <header class="toolbar">
       <strong class="brand">esp-wasm</strong>
       <span class="target">ESP32-S3</span>
+      <button id="btn-folder" class="secondary" aria-expanded="false" aria-controls="folder-panel"
+              title="Edit, build and flash the files of a folder on your computer" hidden>Folder</button>
       <button id="btn-examples" class="secondary" aria-expanded="false" aria-controls="examples-panel"
               title="Browse the Arduino core's and libraries' examples">Examples</button>
       <select id="select-mode" title="Project type">
@@ -56,6 +58,7 @@
     </header>
     <main class="layout">
       <div class="workspace">
+        <aside id="folder-panel" class="examples-panel folder-panel" hidden aria-label="Folder"></aside>
         <aside id="examples-panel" class="examples-panel" hidden aria-label="Examples"></aside>
         <section class="editor-area">
           <div id="debug-bar" class="debug-bar" role="toolbar" aria-label="Debugger" hidden>

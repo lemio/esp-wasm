@@ -55,6 +55,8 @@ export class ExamplesPanel {
     private readonly onOpen: (ex: Example) => void,
     /** The panel's own close button was used. */
     private readonly onClose?: () => void,
+    /** A share button was used: copy a link to the example. Resolves when it's copied. */
+    private readonly onShare?: (ex: Example) => Promise<void>,
   ) {
     root.innerHTML = `
       <div class="examples-head">
@@ -124,6 +126,12 @@ export class ExamplesPanel {
 
   get visible(): boolean {
     return !this.root.hidden;
+  }
+
+  /** An example by its id (loads the list first), for links that name one. */
+  async find(id: string): Promise<Example | undefined> {
+    await this.load();
+    return this.index?.find((i) => i.ex.id === id)?.ex;
   }
 
   async toggle(show = !this.visible): Promise<void> {
@@ -202,10 +210,12 @@ export class ExamplesPanel {
 
   /** withLibrary: in search results examples of different libraries mix, so name the library. */
   private item({ ex, code }: Indexed, terms: string[], codeMatch: boolean, withLibrary: boolean): HTMLElement {
+    const row = document.createElement("div");
+    row.className = "example-row";
+    row.setAttribute("role", "listitem");
     const el = document.createElement("button");
     el.type = "button";
     el.className = "example";
-    el.setAttribute("role", "listitem");
     const title = document.createElement("span");
     title.className = "example-title";
     title.textContent = ex.title;
@@ -231,7 +241,27 @@ export class ExamplesPanel {
       el.append(snippet);
     }
     el.addEventListener("click", () => this.onOpen(ex));
-    return el;
+    row.append(el);
+
+    if (this.onShare) {
+      const share = document.createElement("button");
+      share.type = "button";
+      share.className = "small example-share";
+      share.textContent = "Share";
+      share.title = `Copy a link to ${ex.title}`;
+      share.setAttribute("aria-label", `Copy a link to ${ex.title}`);
+      share.onclick = async () => {
+        try {
+          await this.onShare!(ex);
+          share.textContent = "Copied ✓";
+        } catch {
+          share.textContent = "Not copied";
+        }
+        setTimeout(() => (share.textContent = "Share"), 1500);
+      };
+      row.append(share);
+    }
+    return row;
   }
 }
 

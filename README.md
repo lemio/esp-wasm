@@ -60,6 +60,20 @@ Build speed: blink ~0.4 s, a NeoPixel sketch ~2 s. A library compiles once, then
 - **Old ESP-IDF headers** that ESP-IDF 6 removed (`driver/adc.h`) get an empty stand-in
   with a warning.
 
+## Working in a folder on your computer
+
+In Chrome and Edge (File System Access API), **Folder** opens a folder you choose:
+
+- Click a source file to edit it. Its folder is the project that gets built and flashed: the files
+  beside it and in its `src/`. Other text files open as extra tabs.
+- Nothing is written until you save (⌘S / Ctrl+S, or **Save**). Unsaved files are marked ●, and
+  closing or reloading the page then asks whether to leave. Building uses what's in the editor.
+- Opening an example writes it into a folder of its own, with `esp-wasm.json` recording its board.
+  Existing files are never overwritten: a changed copy is kept and the new one gets a number.
+- After a reload the folder comes back; if the browser wants permission again, click **Reopen**.
+
+**Close folder** returns to the project kept in the browser.
+
 ## Trace (debugging without JTAG)
 
 Tick **Trace** and flash. The debugger bar works with the usual keys:
